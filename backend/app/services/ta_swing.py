@@ -22,7 +22,95 @@ class SwingTechnicalAnalysis:
     """
     Dedicated technical analysis module exclusively for Swing Trading criteria.
     V3: Conviction-Weighted Multi-Strategy with MACD Confluence & Adaptive R:R.
+    V4 (analyst review): structure-based stops, resistance-aware targets,
+    a hard minimum reward:risk, a real base-length measure and an
+    upside-only squeeze definition.
     """
+
+    # Minimum reward:risk to the FIRST target after capping at overhead resistance.
+    MIN_RR = 1.5
+    # Never accept a stop wider than this many ATRs — the R:R maths stops working.
+    MAX_STOP_ATR = 3.0
+
+    @staticmethod
+    def find_overhead_resistance(df: pd.DataFrame, entry: float, atr: float, lookback: int = 250, swing_window: int = 5):
+        """
+        Nearest swing high ABOVE the entry (ignores the last `swing_window` bars, which
+        cannot be confirmed as swing points yet). Returns None when price is at/near a
+        52-week high and there is no overhead supply in the lookback window.
+        """
+        try:
+            highs = df['high'].iloc[-lookback:]
+            if len(highs) <= 2 * swing_window + 1:
+                return None
+            roll_max = highs.rolling(2 * swing_window + 1, center=True).max()
+            swing_highs = highs[(highs == roll_max)].dropna()
+            # Only levels that are meaningfully above entry (> 0.25 ATR) count as resistance
+            above = swing_highs[swing_highs > entry + 0.25 * max(atr, 0.0)]
+            if above.empty:
+                return None
+            return float(above.min())
+        except Exception:
+            return None
+
+    @staticmethod
+    def measure_base(df: pd.DataFrame, max_depth_pct: float = 15.0, min_days: int = 5, max_days: int = 60, exclude_last: int = 1) -> dict:
+        """
+        Length of the price base BEFORE the breakout bar: the longest window (ending the day
+        before the breakout) whose high-to-low depth stays within `max_depth_pct`.
+        Replaces the old "range < 1.5 ATR" streak, which counted almost every day as
+        consolidation (a normal day is < 1.5 ATR by definition).
+        """
+        out = {"days": 0, "depth_pct": 0.0, "base_high": 0.0, "base_low": 0.0}
+        try:
+            end = len(df) - exclude_last
+            best = None
+            for n in range(min_days, max_days + 1):
+                start = end - n
+                if start < 0:
+                    break
+                win = df.iloc[start:end]
+                hi = safe_scalar(win['high'].max())
+                lo = safe_scalar(win['low'].min())
+                if hi <= 0:
+                    break
+                depth = (hi - lo) / hi * 100
+                if depth <= max_depth_pct:
+                    best = (n, depth, hi, lo)
+                else:
+                    break  # depth only grows as the window extends back
+            if best:
+                out = {"days": best[0], "depth_pct": round(best[1], 1), "base_high": best[2], "base_low": best[3]}
+        except Exception:
+            pass
+        return out
+
+    @staticmethod
+    def build_trade_levels(entry: float, structural_stop: float, atr: float, rr_target: float,
+                           resistance, min_stop_atr: float = 1.0, max_stop_atr: float = None):
+        """
+        Turns a structural stop + desired R multiple into executable levels.
+        - Stop is never tighter than `min_stop_atr` ATR (noise) and, if `max_stop_atr` is
+          given, never wider than that.
+        - Target 1 = min(entry + rr_target * risk, overhead resistance).
+        Returns (stop, target_1, target_2, risk, rr_to_target_1, capped_by_resistance).
+        """
+        max_stop_atr = max_stop_atr or SwingTechnicalAnalysis.MAX_STOP_ATR
+        risk = entry - structural_stop
+        risk = max(risk, atr * min_stop_atr)
+        risk = min(risk, atr * max_stop_atr)
+        stop = entry - risk
+        t1_rr = entry + risk * rr_target
+        capped = False
+        if resistance is not None and resistance < t1_rr:
+            # Exit just under the level: supply sits AT resistance, so we sell in front of it
+            t1 = resistance - 0.1 * atr
+            capped = True
+        else:
+            t1 = t1_rr
+        t2 = max(t1, entry + risk * (rr_target + 1.0))
+        rr = (t1 - entry) / risk if risk > 0 else 0.0
+        return stop, t1, t2, risk, rr, capped
 
     @staticmethod
     def compute_context(df: pd.DataFrame) -> dict:
@@ -238,7 +326,13 @@ class SwingTechnicalAnalysis:
         
         if not is_macro_bullish:
             return {"match": False, "reason": f"Fails Trend Filter (Below SMAs)"}
-        
+
+        # [V4] Stage-2 uptrend: buying dips only makes sense when the intermediate trend
+        # (50 SMA) is above the long-term trend (200 SMA). A dip in a stock whose 50 is
+        # under its 200 is a bounce in a downtrend, not a pullback.
+        if sma_200 > 0 and sma_50 < sma_200:
+            return {"match": False, "reason": "Not a Stage-2 Uptrend (SMA50 below SMA200)"}
+
         # Slope down = conviction penalty, not hard reject
         slope_penalty = False
         if not is_slope_up:
@@ -348,9 +442,10 @@ class SwingTechnicalAnalysis:
         # 4. RSI Setup Mapping (30-70)
         _rsi = ctx['rsi'].iloc[-1]
         rsi = safe_scalar(_rsi)
-        # [V44] Raised RSI ceiling from 70 to 75 — strong uptrends often have RSI 70-75
-        if not (30 <= rsi <= 75):
-            return {"match": False, "reason": f"RSI ({round(rsi,1)}) out of 30-75 range"}
+        # [V4] A pullback means momentum has cooled. RSI above ~68 on the "bounce" day means
+        # the stock never really pulled back — that's a continuation/breakout, handled elsewhere.
+        if not (30 <= rsi <= 68):
+            return {"match": False, "reason": f"RSI ({round(rsi,1)}) out of 30-68 pullback range"}
             
         setup_type = "REVERSAL_PULLBACK" if rsi < 40 else "STANDARD_PULLBACK"
         reasons.append({"text": f"Setup: {setup_type}", "type": "positive", "label": "RSI", "value": round(rsi, 1)})
@@ -405,19 +500,31 @@ class SwingTechnicalAnalysis:
         
         # Adaptive multiplier: Tighter SL in strong trends (ADX>30), wider in weak
         if adx >= 30:
-            atr_sl_mult = 1.5   # Strong trend = tight stop
-            rr_ratio = 3.0      # Target more aggressive
+            rr_ratio = 3.0      # Strong trend: let it run further
         elif adx >= 20:
-            atr_sl_mult = 2.0   # Normal trend
             rr_ratio = 2.5
         else:
-            atr_sl_mult = 2.5   # Choppy = wider stop needed
-            rr_ratio = 2.0      # Conservative target
-        
-        sl = c_c - (atr * atr_sl_mult)
-        risk = c_c - sl
-        target = c_c + (risk * rr_ratio)
-        
+            rr_ratio = 2.0      # Weak trend: conservative target
+
+        # [V4] Structural stop: just under the pullback's swing low (last 5 sessions).
+        # The old stop was a fixed ATR multiple from the close, which ignored where the
+        # setup is actually proven wrong (a break of the low that just held support).
+        swing_low = safe_scalar(df['low'].iloc[-5:].min())
+        structural_stop = swing_low - 0.25 * atr
+        if atr > 0 and (c_c - structural_stop) > atr * SwingTechnicalAnalysis.MAX_STOP_ATR:
+            return {"match": False, "reason": f"Stop too wide (swing low {round((c_c - structural_stop) / atr, 1)} ATR away)"}
+
+        resistance = SwingTechnicalAnalysis.find_overhead_resistance(df, c_c, atr)
+        sl, target, target_2, risk, rr_actual, capped = SwingTechnicalAnalysis.build_trade_levels(
+            c_c, structural_stop, atr, rr_ratio, resistance)
+
+        # [V4] Reward:risk gate. A pullback that bounces straight into a prior swing high
+        # has no room to pay — the most common reason "good looking" dips lose money.
+        if rr_actual < SwingTechnicalAnalysis.MIN_RR:
+            return {"match": False, "reason": f"Overhead resistance at {round(resistance, 2) if resistance else '-'} leaves R:R {round(rr_actual, 2)} < {SwingTechnicalAnalysis.MIN_RR}"}
+        if capped:
+            reasons.append({"text": f"Target capped below resistance {round(resistance, 2)} (R:R {round(rr_actual, 1)})", "type": "caution", "label": "TARGET", "value": "CAPPED"})
+
         # --- V3: Conviction Score (passed to engine for weighted scoring) ---
         conviction = 0
         if macd_bullish: conviction += 2
@@ -447,6 +554,9 @@ class SwingTechnicalAnalysis:
             "entry": c_c,
             "stop_loss": round(sl, 2),
             "target": round(target, 2),
+            "target_2": round(target_2, 2),
+            "rr_ratio": round(rr_actual, 2),
+            "resistance": round(resistance, 2) if resistance else None,
             "risk": round(risk, 2),
             "atr": atr,
             "rsi": rsi,
@@ -455,11 +565,14 @@ class SwingTechnicalAnalysis:
             "vol_3d_avg": round(vol_3d_avg, 2),
             "vol_5d_avg": round(vol_5d_avg, 2),
             "conviction": conviction,
+            "max_conviction": 13,
             "macd_bullish": macd_bullish,
             "macd_recovering": macd_recovering,
             "obv_rising": obv_rising,
             "gap_filter_passed": True,
-            "relative_strength": "OUTPERFORM",
+            # [V4] Truthful label — the filter above allows up to 5% underperformance
+            "relative_strength": "OUTPERFORM" if stock_20d_ret > nifty_20d_ret else "INLINE",
+            "stock_20d_return": round(stock_20d_ret, 2),
             "is_hybrid_exit": False,
             "avwap_60d_low": safe_scalar(ctx.get('avwap_60d_low', pd.Series(dtype=float)).iloc[-1]) if isinstance(ctx.get('avwap_60d_low'), pd.Series) and not ctx.get('avwap_60d_low').empty else 0.0,
             "vpvr_poc_90d": ctx.get('vpvr_poc_90d', 0.0),
@@ -532,13 +645,23 @@ class SwingTechnicalAnalysis:
         
         # We also allow BB Squeeze Breakouts even if it isn't a fresh 10-day high yet.
         # --- V3: Bollinger Band Squeeze Confirmation ---
+        # [V4] Two corrections:
+        #  1. "Squeezed" now means band width in the bottom quartile of the last ~6 months.
+        #     The old test (width < its own 20-day mean) is true about half the time.
+        #  2. Band expansion happens on breakDOWNS too, so the close must also clear the
+        #     upper band or the prior 20-day high — otherwise it isn't a breakout at all.
         bb_width = ctx['bb_width']
-        if len(bb_width.dropna()) >= 20:
+        bw_valid = bb_width.dropna()
+        if len(bw_valid) >= 40:
             current_bw = safe_scalar(bb_width.iloc[-1])
-            avg_bw_20 = safe_scalar(bb_width.iloc[-20:].mean())
-            bb_was_squeezed = safe_scalar(bb_width.iloc[-2]) < avg_bw_20
-            bb_expanding = current_bw > safe_scalar(bb_width.iloc[-2])
-            is_squeeze_breakout = bb_was_squeezed and bb_expanding
+            prev_bw = safe_scalar(bb_width.iloc[-2])
+            squeeze_threshold = safe_scalar(bw_valid.iloc[-121:-1].quantile(0.25))
+            bb_was_squeezed = prev_bw <= squeeze_threshold
+            bb_expanding = current_bw > prev_bw
+            upper_band = safe_scalar(ctx['bb_upper'].iloc[-1])
+            prior_20d_high = safe_scalar(df['high'].iloc[-21:-1].max())
+            upside_release = c_c >= upper_band * 0.995 or c_c > prior_20d_high
+            is_squeeze_breakout = bb_was_squeezed and bb_expanding and upside_release
         else:
             is_squeeze_breakout = False
 
@@ -604,15 +727,11 @@ class SwingTechnicalAnalysis:
         # Count how many days before breakout the stock was in a tight range.
         # Longer consolidation = stronger breakout (more energy stored).
         # A day is "consolidating" if its daily range < 1.5x ATR.
-        consol_days = 0
-        atr_consol = safe_scalar(ctx['atr'].iloc[-1])
-        if atr_consol > 0 and len(df) >= 30:
-            for j in range(2, min(61, len(df))):
-                day_range = safe_scalar(df['high'].iloc[-j]) - safe_scalar(df['low'].iloc[-j])
-                if day_range < (atr_consol * 1.5):
-                    consol_days += 1
-                else:
-                    break  # First wide-range day = consolidation ended
+        # [V4] Real base measurement: longest window before the breakout bar whose
+        # high-to-low depth is <= 15%. (Old logic counted days with range < 1.5 ATR, which
+        # is nearly every day, so almost every stock scored a "60-day base".)
+        base = SwingTechnicalAnalysis.measure_base(df, max_depth_pct=15.0, exclude_last=1)
+        consol_days = base["days"]
 
         reasons.append({"text": "Bullish Momentum Supported", "type": "positive", "label": "RSI", "value": round(rsi, 1)})
 
@@ -691,11 +810,23 @@ class SwingTechnicalAnalysis:
         else:
             atr_sl_mult = 2.5
             rr_target_1 = 2.0
-        
-        sl = c_c - (atr * atr_sl_mult)
-        risk = c_c - sl
-        target_1 = c_c + (risk * rr_target_1)
-        
+
+        # [V4] Structural stop: a breakout is wrong once price falls back inside the base.
+        # Stop goes just under the breakout pivot (or today's low, whichever is lower), but
+        # never wider than the ATR multiple above and never tighter than 1 ATR.
+        pivot_level = high_val if (is_breakout and high_val > 0) else safe_scalar(latest['low'])
+        structural_stop = min(pivot_level, safe_scalar(latest['low'])) - 0.25 * atr
+        resistance = SwingTechnicalAnalysis.find_overhead_resistance(df, c_c, atr)
+        sl, target_1, target_2, risk, rr_actual, capped = SwingTechnicalAnalysis.build_trade_levels(
+            c_c, structural_stop, atr, rr_target_1, resistance, max_stop_atr=atr_sl_mult)
+
+        if rr_actual < SwingTechnicalAnalysis.MIN_RR:
+            return {"match": False, "reason": f"Overhead resistance at {round(resistance, 2) if resistance else '-'} leaves R:R {round(rr_actual, 2)} < {SwingTechnicalAnalysis.MIN_RR}"}
+        if capped:
+            reasons.append({"text": f"Target capped below resistance {round(resistance, 2)} (R:R {round(rr_actual, 1)})", "type": "caution", "label": "TARGET", "value": "CAPPED"})
+        else:
+            reasons.append({"text": "No overhead supply (clear air above)", "type": "positive", "label": "TARGET", "value": "CLEAR"})
+
         # --- V3: Conviction Score ---
         conviction = 0
         if macd_bullish: conviction += 2
@@ -729,6 +860,12 @@ class SwingTechnicalAnalysis:
             "entry": c_c,
             "stop_loss": round(sl, 2),
             "target": round(target_1, 2),
+            "target_2": round(target_2, 2),
+            "rr_ratio": round(rr_actual, 2),
+            "rr_target_1": rr_target_1,
+            "resistance": round(resistance, 2) if resistance else None,
+            "base_depth_pct": base["depth_pct"],
+            "max_conviction": 12,
             "risk": round(risk, 2),
             "atr": atr,
             "rsi": rsi,
@@ -743,7 +880,7 @@ class SwingTechnicalAnalysis:
             "is_squeeze_breakout": is_squeeze_breakout,
             "is_hybrid_exit": True,
             "gap_filter_passed": True,
-            "relative_strength": "OUTPERFORM",
+            "relative_strength": "OUTPERFORM" if stock_20d_ret > nifty_20d_ret else "INLINE",
             "stock_20d_return": round(stock_20d_ret, 2),
             "breakout_strength": "STRONG",
             "volatility_ratio": round(current_range / max(avg_range_10d, 0.1), 2),

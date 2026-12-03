@@ -16,6 +16,9 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from app.services.ta_swing import ta_swing, safe_scalar
 
+# Delivery (CNC) round-trip cost as a fraction of entry price
+ROUND_TRIP_COST_PCT = 0.003
+
 
 def fetch_nse_data(symbol_clean, from_date, to_date):
     """Fetch daily OHLCV from NSE India via jugaad-data."""
@@ -123,6 +126,9 @@ def simulate_trade(active_trade, latest_row, ctx, i):
             active_trade['r_multiple'] = (r1 + r2) / 2
         else:
             active_trade['r_multiple'] = (active_trade['exit_price'] - active_trade['entry']) / risk
+        # [V4] Deduct realistic delivery round-trip costs (STT 0.1% x2, exchange, stamp,
+        # GST, DP charge + ~0.05% slippage) ≈ 0.30% of entry, expressed in R.
+        active_trade['r_multiple'] -= (active_trade['entry'] * ROUND_TRIP_COST_PCT) / risk
 
     return active_trade
 
@@ -168,6 +174,8 @@ def run_backtest(symbols, years=2):
             continue
 
         print(f"  Data: {len(df)} days | Computing indicators...")
+        # Full-series context is used ONLY for causal rolling series (e.g. EMA9 trail).
+        # Signal generation recomputes the context on each slice — see below.
         ctx = ta_swing.compute_context(df)
 
         active_trade = None
@@ -186,7 +194,11 @@ def run_backtest(symbols, years=2):
                 continue
 
             df_slice = df.iloc[:i + 1]
-            ctx_slice = {k: (v.iloc[:i + 1] if isinstance(v, pd.Series) else v) for k, v in ctx.items()}
+            # [V4 FIX] Look-ahead bias: slicing a context computed on the FULL history leaked
+            # future data — the 90-day volume POC and 60-day AVWAP are scalars/anchors taken
+            # from the END of the series, and weekly series were sliced by daily position
+            # (iloc[:i+1] on a weekly index = weeks far in the future). Recompute per slice.
+            ctx_slice = ta_swing.compute_context(df_slice)
             nifty_ret = nifty_returns.get(date_key, 0)
 
             try:
