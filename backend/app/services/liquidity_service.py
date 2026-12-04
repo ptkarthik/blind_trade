@@ -105,6 +105,14 @@ class LiquidityService:
                 if isinstance(vol_series, pd.DataFrame):
                     vol_series = vol_series.iloc[:, 0]
                 
+                # [V4 FIX] Benchmark = PRIOR sessions only. Including today (and its still-
+                # forming candle) contaminates the baseline we compare today's volume against.
+                ist_dates = pd.Index(ist_times.date)
+                prior_mask = ist_dates < ist_dates[-1]
+                if prior_mask.sum() >= 25:  # need at least ~1 full prior session
+                    time_buckets = time_buckets[prior_mask]
+                    vol_series = vol_series[prior_mask]
+
                 # Group by time bucket and take median
                 bucket_df = pd.DataFrame({'bucket': time_buckets, 'volume': vol_series.values})
                 benchmarks = bucket_df.groupby('bucket')['volume'].median().to_dict()

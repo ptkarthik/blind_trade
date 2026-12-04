@@ -21,6 +21,11 @@ from app.services.utils import sanitize_data
 logger = logging.getLogger(__name__)
 
 class SwingEngine:
+    # [V4] Tradability floor. Scanning the whole NSE list without one surfaces illiquid
+    # names where the chart is noise, spreads are wide and stops slip badly.
+    MIN_AVG_TURNOVER_CR = 3.0   # 20-day average traded value, in ₹ crore
+    MIN_PRICE = 30.0            # avoid penny stocks / operator counters
+
     def __init__(self):
         self.job_states = {} # { job_id: {"progress": int, "total_steps": int, "results": list, "failed_symbols": list, "status_msg": str} }
         self.market_context = {"nifty_bullish": False, "nifty_sma50": 0, "nifty_price": 0}
@@ -95,8 +100,16 @@ class SwingEngine:
                 
                 from ta.momentum import RSIIndicator
                 nifty_rsi = safe_scalar(RSIIndicator(close=df_nifty['close'], window=14).rsi().iloc[-1])
-                
+
+                # [V4] Primary-trend regime: Nifty vs its 200-DMA. Swing longs below the
+                # 200-DMA have materially worse odds, so scoring penalises them.
+                nifty_sma200 = 0.0
+                if len(df_nifty) >= 200:
+                    nifty_sma200 = safe_scalar(SMAIndicator(close=df_nifty['close'], window=200).sma_indicator().iloc[-1])
+
                 self.market_context = {
+                    "nifty_above_200dma": (nifty_price > nifty_sma200) if nifty_sma200 > 0 else True,
+                    "nifty_sma200": nifty_sma200,
                     "nifty_bullish": nifty_price > nifty_sma50,
                     "nifty_sma50": nifty_sma50,
                     "nifty_price": nifty_price,
@@ -320,7 +333,29 @@ class SwingEngine:
                 
             real_price = safe_scalar(df_1d['close'].iloc[-1])
             if real_price <= 0: return None
-            
+
+            # [V4] Liquidity / price floor (use completed sessions only for the average)
+            try:
+                completed = df_1d.iloc[-21:-1] if len(df_1d) > 21 else df_1d
+                avg_turnover_cr = float((completed['close'] * completed['volume']).mean()) / 1e7
+            except Exception:
+                avg_turnover_cr = 0.0
+            if real_price < self.MIN_PRICE or avg_turnover_cr < self.MIN_AVG_TURNOVER_CR:
+                self.log(f"   {sym}: ILLIQUID (₹{round(real_price, 2)}, avg turnover ₹{round(avg_turnover_cr, 2)} Cr < ₹{self.MIN_AVG_TURNOVER_CR} Cr)")
+                return None
+
+            # [V4] Is the last candle today's still-forming session? Swing setups are defined
+            # on the daily CLOSE; mid-session the candle shape and volume are incomplete.
+            is_provisional = False
+            try:
+                import pytz
+                now_ist = datetime.now(pytz.timezone('Asia/Kolkata'))
+                last_day = pd.Timestamp(df_1d.index[-1]).date()
+                mins = now_ist.hour * 60 + now_ist.minute
+                is_provisional = (last_day == now_ist.date()) and now_ist.weekday() < 5 and (9 * 60 + 15) <= mins < (15 * 60 + 30)
+            except Exception:
+                is_provisional = False
+
             # 2. Parallel Strategy Execution
             nifty_20d_ret = self.market_context.get("nifty_20d_return", 0)
             
@@ -376,18 +411,19 @@ class SwingEngine:
             is_nifty_bullish = self.market_context.get("nifty_bullish", False)
             is_market_exhausted = self.market_context.get("nifty_exhausted", False)
             
+            high_20 = safe_scalar(df_1d['high'].iloc[-21:-1].max())
+            is_near_high = (high_20 - real_price) / max(high_20, 1) < 0.01
+
             if is_market_exhausted:
+                # [V4 FIX] Previously this selection was overwritten by the block below,
+                # so breakouts still got through in an overbought market.
                 if pb_result["match"]:
                     selected = pb_result
                     selected["market_context"] = "OVERBOUGHT_RECOVERY"
                 else:
                     self.log(f"    ️ {sym}: SKIP (Market Exhausted, no Pullback)")
                     return None
-            
-            high_20 = safe_scalar(df_1d['high'].iloc[-21:-1].max())
-            is_near_high = (high_20 - real_price) / max(high_20, 1) < 0.01
-
-            if pb_result["match"] and bo_result["match"]:
+            elif pb_result["match"] and bo_result["match"]:
                 if is_nifty_bullish or is_near_high:
                     selected = bo_result
                 else:
@@ -437,8 +473,10 @@ class SwingEngine:
             # --- Component 1: Conviction Score (max 25) ---
             # This is pre-calculated by ta_swing based on pattern quality + indicator confluence
             conviction = selected.get("conviction", 0)
-            max_conviction = 12 if selected["strategy"] == "BREAKOUT" else 10
-            conv_score = round((conviction / max(max_conviction, 1)) * 25)
+            # [V4 FIX] Pullback conviction can reach 13, but was divided by 10, so this
+            # component could hit 32/25 and pullbacks were systematically over-ranked.
+            max_conviction = selected.get("max_conviction", 12 if selected["strategy"] == "BREAKOUT" else 13)
+            conv_score = min(25, round((conviction / max(max_conviction, 1)) * 25))
             score += conv_score
             score_breakdown.append(f"Conviction: +{conv_score} ({conviction}/{max_conviction})")
             selected.setdefault("reasons", []).append({"text": f"Core Conviction Score ({conviction}/{max_conviction})", "impact": conv_score, "layer": 1, "type": "positive"})
@@ -538,7 +576,12 @@ class SwingEngine:
             # Nifty trend alignment
             if is_nifty_bullish:
                 mkt_score += 5
-            
+            # [V4] Primary bear market (Nifty < 200-DMA): most breakouts fail, dips keep dipping
+            if not self.market_context.get("nifty_above_200dma", True):
+                mkt_score -= 8
+                score_breakdown.append("Bear Regime: -8 (Nifty < 200-DMA)")
+                selected.setdefault("reasons", []).append({"text": "Market below 200-DMA (primary downtrend)", "impact": -8, "layer": 3, "type": "negative"})
+
             # Breadth support
             if ad_ratio >= 1.2:
                 mkt_score += 5
@@ -868,7 +911,11 @@ class SwingEngine:
                 
             # --- V46 Penalty 4.5: EMA20 Stretch Ramp ---
             # Penalizes 5-12% stretch so score degrades before hitting the 12% hard gate
+            # [V4 FIX] ema20_val / ema20_dist_val were only defined further down, so this
+            # raised NameError, was swallowed by `except`, and the penalty NEVER applied.
             try:
+                ema20_val = safe_scalar(ctx['ema_20'].iloc[-1])
+                ema20_dist_val = ((real_price - ema20_val) / ema20_val) * 100 if ema20_val > 0 else 0
                 if ema20_val > 0:
                     if ema20_dist_val > 8.0:
                         ema20_pen = 8
@@ -971,9 +1018,10 @@ class SwingEngine:
                             is_hidden_alpha_divergence = True
 
             if is_hidden_alpha_divergence:
-                # Refund the macro penalties because the micro-signals override them
+                # Refund the macro penalties because the micro-signals override them.
+                # [V4 FIX] The penalties are zeroed below (they haven't been subtracted
+                # yet), so ALSO adding the rebate to the score counted it twice.
                 rebate = ad_penalty + sector_penalty
-                score += rebate
                 score_breakdown.append(f"HiddenAlpha Rebate: +{rebate}")
                 selected.setdefault("reasons", []).append({
                     "text": "Hidden Alpha Divergence (Institutional Volume + RS overriding Sector Weakness)", 
@@ -1009,6 +1057,9 @@ class SwingEngine:
             else:
                 signal_type = "HOLD"  # Low-conviction: surface but don't recommend action
 
+            if is_provisional:
+                selected.setdefault("reasons", []).append({"text": "Provisional: today's candle is still forming — confirm on the 3:30 PM close", "impact": 0, "layer": 3, "type": "caution"})
+
             # --- HIGH VISIBILITY MATCH LOG ---
             icon = " BREAKOUT" if strategy_name == "BREAKOUT" else " PULLBACK"
             self.log(f"   {icon} ━━ {sym} ━━ Score: {final_score} ({confidence}) [{signal_type}] | {' | '.join(score_breakdown)}")
@@ -1029,10 +1080,15 @@ class SwingEngine:
             
             # Update verdict with specific portfolio advice
             verdict = f"SWING ({selected['strategy']}): {selected['setup_type']} detected. "
+            rr_txt = f"{selected.get('rr_ratio', 0)}R"
             if selected.get("strategy") == "BREAKOUT":
-                verdict += f"Hybrid Exit: Partial at {target} (1.5R), then trail via EMA 9. "
+                verdict += f"Hybrid Exit: Partial at {target} ({rr_txt}), then trail via EMA 9. "
             else:
-                verdict += f"Conservative Target at {target} (2R). "
+                verdict += f"Target at {target} ({rr_txt}). "
+            if selected.get("resistance"):
+                verdict += f"Overhead resistance ~{selected['resistance']}. "
+            if is_provisional:
+                verdict += "PROVISIONAL until today's close. "
             
             verdict += f"Ref Capital (1L) Allocation: {port_result['exposure_pct']}%."
 
@@ -1095,6 +1151,11 @@ class SwingEngine:
                 "entry": round(real_price, 2),
                 "stop_loss": sl,
                 "target": target,
+                "target_2": selected.get("target_2"),
+                "rr_ratio": selected.get("rr_ratio"),
+                "resistance": selected.get("resistance"),
+                "provisional": is_provisional,
+                "avg_turnover_cr": round(avg_turnover_cr, 2),
                 "is_hybrid": selected.get("is_hybrid_exit", False),
                 "hold_duration": dynamic_hold,
                 "priority": final_score,

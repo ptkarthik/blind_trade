@@ -18,6 +18,8 @@ from datetime import datetime, timedelta
 from app.core.config import settings
 from ta.trend import EMAIndicator
 from ta.volatility import AverageTrueRange
+# [V4 FIX] MFIIndicator was used below but never imported -> NameError swallowed -> MFI always 50
+from ta.volume import MFIIndicator
 
 def safe_scalar(x):
     if x is None: return 0.0
@@ -51,6 +53,12 @@ class IntradayEngine:
             "unlock_threshold": 3,
             "base_capital": 100000,              # [V31 GAP#2] User-configurable base capital
             "max_capital_pct_per_trade": 0.20,    # [V31 GAP#2] Never more than 20% in one trade
+            # [V4] No fresh MIS entries after this IST time: brokers auto-square-off ~15:15-15:20,
+            # so a late entry has < 30 min to work and its target is mathematically unreachable.
+            "last_entry_hhmm": (14, 45),
+            # [V4] Max age of the newest 15m candle. The index is the candle START time, so a
+            # healthy feed can legitimately be up to 15 min "old"; 10 min rejected 1/3 of all scans.
+            "max_staleness_sec": 1200,
         }
         
         # [PHASE 94]: Hard memory/concurrency constraints
@@ -218,8 +226,11 @@ class IntradayEngine:
             sector = market_service.get_sector_for_symbol(sym)
             if sector == "General": continue
             
-            # Safe access to Day Open (9:15 candle)
+            # Safe access to Day Open (9:15 candle) — [V4 FIX] today's, not the window's first
             try:
+                if isinstance(df.index, pd.DatetimeIndex):
+                    _t = df[df.index.date == df.index[-1].date()]
+                    if not _t.empty: df = _t
                 if 'open' in df.columns:
                     day_open = float(df['open'].iloc[0])
                 else:
@@ -414,6 +425,15 @@ class IntradayEngine:
             l1_score, l1_data = self._run_layer1(indicators)
             indicators["l1_score"] = l1_score
             l2_score, l2_data = self._run_layer2(indicators, df_15m)
+
+            # [V4 FIX] Direction-consistent DNA score (see _run_layer1)
+            _mode = l2_data.get("mode", "NONE")
+            if _mode not in ("NONE", "EXHAUSTED"):
+                _trade_short = "SHORT" in _mode
+                _l1_bearish = indicators["price"] < indicators["ema20"] and indicators["distance_vwap"] < -0.5
+                if _trade_short != _l1_bearish:
+                    l1_score, l1_data = self._run_layer1(indicators, direction="SHORT" if _trade_short else "LONG")
+                    indicators["l1_score"] = l1_score
             
             # [V17] Beta-Adjusted RS Alpha (Stock vs Index)
             index_rets = global_index_ctx.get("15m_returns", pd.Series())
@@ -548,8 +568,18 @@ class IntradayEngine:
                 # Naive timestamp — assume UTC (Yahoo default), convert to IST
                 last_candle_ist = pytz.utc.localize(last_candle_ts.to_pydatetime()).astimezone(ist)
             staleness_seconds = (now_ist - last_candle_ist).total_seconds()
-            if is_market_open and staleness_seconds > 600: # 10m limit
-                return {"symbol": sym, "skip_reason": "Stale Data (>10m)"}
+            if is_market_open and staleness_seconds > self.CONFIG.get("max_staleness_sec", 1200):
+                return {"symbol": sym, "skip_reason": f"Stale Data (>{int(self.CONFIG.get('max_staleness_sec', 1200) / 60)}m)"}
+
+            # [V4] Entry cut-off: no new intraday positions late in the session
+            try:
+                _lt = df_15m.index[-1]
+                _lt = _lt.tz_convert('Asia/Kolkata') if getattr(_lt, 'tzinfo', None) is not None else _lt
+                _cut_h, _cut_m = self.CONFIG.get("last_entry_hhmm", (14, 45))
+                if (_lt.hour, _lt.minute) >= (_cut_h, _cut_m):
+                    return {"symbol": sym, "skip_reason": f"Past {_cut_h}:{_cut_m:02d} entry cut-off (MIS square-off risk)"}
+            except Exception:
+                pass
             
             # 2. Volatility Kill-Switch
             atr_pct = indicators['atr'] / real_price
@@ -610,7 +640,16 @@ class IntradayEngine:
             # --- PRIORITY CALCULATION ---
             indicators["ers_score"] = ers_score
             scan_history = self.persistence_cache.get(sym, [])
-            persistence_count = sum(1 for s in scan_history if s.get("score", 0) >= 70)
+            # [V4 FIX] Only count scans from the last 2 hours — yesterday's strength is not
+            # "accumulating interest" today, but it used to add up to +8 points.
+            _now_utc = datetime.utcnow()
+            def _recent(entry):
+                t = entry.get("time")
+                if isinstance(t, str):
+                    try: t = datetime.fromisoformat(t)
+                    except Exception: return False
+                return isinstance(t, datetime) and (_now_utc - t.replace(tzinfo=None)).total_seconds() <= 7200
+            persistence_count = sum(1 for s in scan_history if s.get("score", 0) >= 70 and _recent(s))
             
             # [V19 APEX-E] MOMENTUM PERSISTENCE BOOST
             # Stocks in 3+ consecutive scans with score >= 70 = accumulating institutional interest
@@ -725,22 +764,28 @@ class IntradayEngine:
             pivot_data = indicators.get("pivots", {})
             vwap_val = indicators.get("vwap_val", 0)
             
+            # [V4 FIX] Structural target. Two analyst errors in the old block:
+            #  (a) when the nearest pivot/VWAP was within 0.5%, the code IGNORED it and used an
+            #      ATR target straight through that level — i.e. it bought right under
+            #      resistance and aimed beyond it;
+            #  (b) the L2 pullback engine's synthetic 2R target then overrode everything,
+            #      again ignoring pivots.
+            # Now: candidate = L2 target (if any) else ATR target, then ALWAYS capped at the
+            # nearest opposing level. Breakout-type modes may look through a level that is
+            # within 0.25 ATR (it's being taken out). The RR gate below decides if it's worth it.
+            dyn_target = l2_data.get("dynamic_zones", {}).get("target")
+            candidate = dyn_target if (dyn_target and ((dyn_target < real_price) if is_short else (dyn_target > real_price))) else atr_target
+            breakout_modes = ("BREAKOUT", "BREAKOUT_RETEST", "OPENING_DRIVE", "MOMENTUM", "SHORT_OPENING_DRIVE", "SHORT_MOMENTUM")
+            look_through = atr * 0.25 if alpha_mode in breakout_modes else 0.0
+            levels = [v for v in pivot_data.values() if isinstance(v, (int, float)) and v > 0]
+            if vwap_val and vwap_val > 0:
+                levels.append(vwap_val)
             if is_short:
-                valid_res = [v for v in pivot_data.values() if isinstance(v, (int, float)) and v < real_price * 0.998]
-                if vwap_val < real_price * 0.998: valid_res.append(vwap_val)
-                if valid_res:
-                    nearest_res = max(valid_res) # Highest support below price
-                    target = round(max(nearest_res, real_price - (atr_target_dist * 1.2)), 2) if nearest_res < real_price * 0.995 else atr_target
-                else: target = atr_target
+                opposing = [v for v in levels if v < real_price - look_through]
+                target = round(max([candidate] + opposing), 2) if opposing else round(candidate, 2)
             else:
-                valid_res = [v for v in pivot_data.values() if isinstance(v, (int, float)) and v > real_price * 1.002]
-                if vwap_val > real_price * 1.002: valid_res.append(vwap_val)
-                if valid_res:
-                    nearest_res = min(valid_res)
-                    target = round(min(nearest_res, real_price + (atr_target_dist * 1.2)), 2) if nearest_res > real_price * 1.005 else atr_target
-                else: target = atr_target
-                
-            target = l2_data.get("dynamic_zones", {}).get("target") or target
+                opposing = [v for v in levels if v > real_price + look_through]
+                target = round(min([candidate] + opposing), 2) if opposing else round(candidate, 2)
 
             # [V21] Liquidity Ceiling Compression
             adv20_dollar = adv20 * real_price
@@ -797,6 +842,13 @@ class IntradayEngine:
                 stop_loss = min(stop_loss, ideal_entry - min_sl_dist)
                 
             sl_dist = abs(ideal_entry - stop_loss)
+
+            # [V4] Re-check R:R at the price we will ACTUALLY get (after slippage and the
+            # stop re-anchor above). The first gate used the raw LTP, so slippage could turn a
+            # 1.2R trade into a sub-1R one that still got published.
+            _final_rr = (abs(target - ideal_entry) - ideal_entry * 0.0008) / max(sl_dist, 1e-6)
+            if alpha_mode not in ("NONE", "EXHAUSTED") and _final_rr < 1.2:
+                return {"symbol": sym, "skip_reason": f"Poor RR after slippage ({_final_rr:.2f} < 1.2)"}
             
             # [V20 VANGUARD] BETA-NORMALIZED RISK SIZING
             # 1. Base conviction risk
@@ -848,7 +900,9 @@ class IntradayEngine:
                 "target": target,
                 "stop_loss": stop_loss,
                 # [V40 GAP#12 FIX] Deduct round-trip execution costs (brokerage+STT+stamps ≈ 0.08%)
-                "rr_ratio": round(((target - ideal_entry) - (ideal_entry * 0.0008)) / sl_dist, 2) if sl_dist > 0 else 0,
+                # [V4 FIX] Direction-aware: (target - entry) is negative for shorts, so shorts
+                # used to show a negative R:R in the UI.
+                "rr_ratio": round((abs(target - ideal_entry) - (ideal_entry * 0.0008)) / sl_dist, 2) if sl_dist > 0 else 0,
                 # [V33 GAP#4 FIX] Increased ADV20 stealth from 1% to 2% — institutional standard for liquid stocks
                 "position_size": min(
                     int(risk_amount / sl_dist),
@@ -981,7 +1035,11 @@ class IntradayEngine:
         # FIX #6: Use data timestamp instead of wall clock for RVOL benchmark
         # OLD: datetime.now() — late-batch stocks got stale benchmarks, breaks backtesting
         # NEW: use the actual candle's timestamp from the DataFrame index
-        if isinstance(df.index, pd.DatetimeIndex) and len(df.index) > 0:
+        # [V4 FIX] Bucket must match the candle whose volume we measure (the last COMPLETED
+        # one, iloc[-2]); using index[-1] compared 10:15 volume against the 10:30 benchmark.
+        if isinstance(df.index, pd.DatetimeIndex) and len(df.index) >= 3:
+            time_bucket = df.index[-2].strftime("%H:%M")
+        elif isinstance(df.index, pd.DatetimeIndex) and len(df.index) > 0:
             time_bucket = df.index[-1].strftime("%H:%M")
         else:
             time_bucket = datetime.now().strftime("%H:%M")
@@ -1167,12 +1225,18 @@ class IntradayEngine:
             "vwap_reliability": vwap_reliability
         }
 
-    def _run_layer1(self, indicators):
+    def _run_layer1(self, indicators, direction=None):
         price, ema20, ema_slope = indicators["price"], indicators["ema20"], indicators["ema_slope"]
         distance_vwap, rvol = indicators["distance_vwap"], indicators["rvol"]
         score, reasons = 0, []
         
-        is_bearish_structure = price < ema20 and distance_vwap < -0.5
+        # [V4] direction=None -> infer from structure (first pass, before the alpha mode is
+        # known). After L2 picks a LONG/SHORT mode, L1 is re-scored in THAT direction so a
+        # long trade never collects "price below EMA20" DNA points (and vice versa).
+        if direction is None:
+            is_bearish_structure = price < ema20 and distance_vwap < -0.5
+        else:
+            is_bearish_structure = (direction == "SHORT")
         
         # DNA Recalibration: 10 points per check (Total 40)
         if is_bearish_structure:
@@ -2185,6 +2249,16 @@ class IntradayEngine:
                                    close=df_15m['close'], window=14).average_true_range().iloc[-1]
             ema20 = EMAIndicator(close=df_15m['close'], window=20).ema_indicator().iloc[-1]
             
+            # 0. [V4] SESSION END — intraday positions must be flat before broker auto
+            # square-off (~15:15-15:20 IST), otherwise the broker exits at market + a fee.
+            try:
+                _now = datetime.now(pytz.timezone('Asia/Kolkata'))
+                if _now.weekday() < 5 and (_now.hour, _now.minute) >= (15, 10):
+                    return {"action": "EXIT", "reason": "Intraday square-off window (15:10 IST)",
+                            "urgency": "IMMEDIATE", "exit_price": current_price}
+            except Exception:
+                pass
+
             # 1. HARD STOP HIT — Immediate exit
             stop_hit = current_price >= stop_loss if is_short else current_price <= stop_loss
             if stop_hit:
@@ -2230,7 +2304,13 @@ class IntradayEngine:
             # Tier 1 (+0.5R): Lock breakeven — eliminate loss risk on winning trades
             # Tier 2 (+1.0R): Trail with 1.2 ATR cushion — standard institutional trail
             # Tier 3 (+2.0R): Tight trail with 0.8 ATR — lock most profit on runners
-            unrealized_r = (entry_price - current_price) / max(atr, 1e-6) if is_short else (current_price - entry_price) / max(atr, 1e-6)
+            # [V4 FIX] "R" must be measured in units of the trade's initial RISK (entry->stop),
+            # not ATR — otherwise the +0.5R/+1R/+2R tiers fire at the wrong prices whenever the
+            # stop isn't exactly 1 ATR away. If the stop has already been trailed past entry,
+            # fall back to ATR as the unit.
+            initial_risk = (stop_loss - entry_price) if is_short else (entry_price - stop_loss)
+            r_unit = initial_risk if initial_risk > atr * 0.2 else max(atr, 1e-6)
+            unrealized_r = (entry_price - current_price) / r_unit if is_short else (current_price - entry_price) / r_unit
             
             if unrealized_r > 0.5:
                 if is_short:
@@ -2413,13 +2493,25 @@ class IntradayEngine:
                     
                     # Stitching live 15m onto cached historical 1H
                     if df_15m is not None and not df_15m.empty and df_1h is not None and not df_1h.empty:
-                        today_start = pd.Timestamp.today().normalize()
-                        live_15m = df_15m[df_15m.index >= today_start]
-                        if not live_15m.empty:
-                            live_1h = live_15m.resample('60min', label='right', closed='right').agg({
-                                'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'
-                            }).dropna()
-                            df_1h = pd.concat([df_1h, live_1h]).groupby(level=0).last()
+                        # [V4 FIX] tz-safe stitch. Comparing a tz-aware index with the naive
+                        # Timestamp.today() raised TypeError and aborted the whole batch.
+                        try:
+                            live_15m = df_15m[df_15m.index.date == df_15m.index[-1].date()]
+                            if not live_15m.empty:
+                                live_1h = live_15m.resample('60min', origin='start', label='left', closed='left').agg({
+                                    'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'
+                                }).dropna()
+                                if df_1h.index.tz is None and live_1h.index.tz is not None:
+                                    live_1h.index = live_1h.index.tz_localize(None)
+                                elif df_1h.index.tz is not None and live_1h.index.tz is None:
+                                    live_1h.index = live_1h.index.tz_localize(df_1h.index.tz)
+                                elif df_1h.index.tz is not None:
+                                    live_1h.index = live_1h.index.tz_convert(df_1h.index.tz)
+                                # Drop cached bars from today before appending the live ones
+                                df_1h = df_1h[df_1h.index.date < live_15m.index[0].date()]
+                                df_1h = pd.concat([df_1h, live_1h]).sort_index()
+                        except Exception:
+                            pass
                             
                     df_1d = macro_cache.get_1d_data(s)
 
@@ -2446,8 +2538,11 @@ class IntradayEngine:
                         if df_s is not None and not df_s.empty and len(df_s) >= 2:
                             sector = market_service.get_sector_for_symbol(s)
                             if sector != "General":
-                                # Intraday return: current close vs first candle open
-                                intra_open = float(df_s['open'].iloc[0])
+                                # [V4 FIX] Intraday return vs TODAY's first candle open. iloc[0]
+                                # was the first candle of the 7-day window -> a weekly return.
+                                _today = df_s.index[-1].date()
+                                _today_df = df_s[df_s.index.date == _today]
+                                intra_open = float((_today_df if not _today_df.empty else df_s)['open'].iloc[0])
                                 intra_close = float(df_s['close'].iloc[-1])
                                 if intra_open > 0:
                                     intra_ret = (intra_close - intra_open) / intra_open
@@ -2600,7 +2695,9 @@ class IntradayEngine:
         #      were replaced with only 5-15 after worker saved the final result.
         # NEW: Return ALL filtered results for UI display, but tag the top N as 'recommended'
         #      for execution priority. System state sync uses only recommended set.
-        recommended = all_sorted[:top_n_target]
+        # [V4 FIX] Recommend only setups that cleared the score floor. all_sorted also holds
+        # the HOLD/weak lists, so a thin scan used to "recommend" sub-floor stocks.
+        recommended = filtered[:top_n_target]
         
         # --- AI BRAIN: FINAL GATEKEEPER (INTRADAY MODE) ---
         from app.services.ai_brain import ai_brain
