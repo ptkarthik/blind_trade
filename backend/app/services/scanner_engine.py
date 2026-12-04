@@ -608,9 +608,9 @@ class LongTermScannerEngine:
                 
                 # Special Highlight for Short-Term "High Potential" plays
                 if "Momentum" in holding.get('label', '') or "High-Potential" in play:
-                    verdict += f" [ MOMENTUM] {play}. HIGH potential indicated over {period}. Target: ₹{targets.get('3_year_target')} ({targets.get('projected_cagr')}% expected ROI)."
+                    verdict += f" [ MOMENTUM] {play}. Suggested hold: {period}."
                 elif "suggested hold" not in verdict.lower():
-                    verdict += f" [Advisor] {play} Play. Suggested hold: {period}. Target: ₹{targets.get('3_year_target')} ({targets.get('projected_cagr')}% expected ROI)."
+                    verdict += f" [Advisor] {play} Play. Suggested hold: {period}."
                 
                 # Add Smart Entry Rationale
                 entry_analysis = advisory.get("entry_analysis", {})
@@ -622,9 +622,37 @@ class LongTermScannerEngine:
             if trade_params.get("is_good_rr"):
                 verdict += f" [️ R:R {trade_params['rr_ratio']}]"
 
+            # --- [V6] Analyst checklist (price-based, backtested) decides score and signal ---
+            # Fundamentals above stay on the card as an UNTESTED quality screen.
+            legacy_score, checklist = final_score, None
+            try:
+                from app.services.longterm_checklist import longterm_checklist
+                _daily = await longterm_checklist.daily(sym)
+                _nifty = await longterm_checklist.nifty()
+                checklist = longterm_checklist.score(_daily, _nifty)
+            except Exception as _e:
+                print(f" [LT CHECKLIST] {sym}: {_e}")
+            if checklist:
+                _p, _b, _nb = checklist["probability"], checklist["band"], checklist["n_bands"]
+                _rec = checklist["band_record"] or {}
+                final_score = round(_p * 100, 1)
+                signal = "BUY" if checklist["top"] else "NEUTRAL"
+                verdict = (f"Checklist: {final_score}% chance to beat Nifty over the next 6 months "
+                           f"(band {_b} of {_nb}; this band in 2023-26: {(_rec.get('actual_win') or 0)*100:.0f}% beat Nifty, "
+                           f"avg {_rec.get('avg_excess_pct', 0):+.1f}% vs Nifty). In 2023-26 the top band did NOT beat other "
+                           f"stocks scored the same month, so treat this as a screen, not a forecast. "
+                           f"Fundamentals shown below are a quality check that could not be backtested. " + verdict)
+                top_reasons = [{"text": r["text"], "type": r["type"], "label": r["label"], "value": str(r["value"]),
+                                "impact": r["impact"]} for r in checklist["reasons"][:6]] + list(top_reasons or [])[:4]
+
             return {
                 "symbol": sym,
                 "score": final_score,
+                "legacy_score": legacy_score,
+                "checklist": ({"probability": round(checklist["probability"], 4), "band": checklist["band"],
+                               "n_bands": checklist["n_bands"], "score_date": checklist["score_date"],
+                               "band_record": checklist["band_record"], "reasons": checklist["reasons"]}
+                              if checklist else None),
                 "signal": signal,
                 "price": real_price,
                 "analysis_mode": "LONGTERM_INVEST",
@@ -654,6 +682,11 @@ class LongTermScannerEngine:
                 },
                 "reasons": top_reasons, 
                 "groups": {
+                    **({"Analyst Checklist (backtested)": {
+                        "score": final_score,
+                        "details": [{"text": r["text"], "type": r["type"], "label": r["label"], "value": str(r["value"])}
+                                    for r in checklist["reasons"]],
+                        "status": "TOP BAND" if checklist["top"] else f"BAND {checklist['band']}"}} if checklist else {}),
                     "Fundamental": {
                         "score": fund_score, 
                         "details": fund_details,

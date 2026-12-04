@@ -211,8 +211,18 @@ class PositionManager:
 
                 alerts_generated = 0
 
+                # A REAL buy placed from the app is stored twice: a PaperTrade(trade_type=REAL)
+                # AND a SwingTrade "guardian" record for the same shares. Evaluating both sent
+                # TWO market SELLs for one position (the 2nd sells other holdings or, for MIS,
+                # opens a short). The SwingTrade is the guardian record, so skip its REAL twin.
+                swing_symbols = {t.symbol for t in open_swing}
+
                 for trade in open_trades:
                     symbol = trade.symbol
+                    if (isinstance(trade, PaperTrade)
+                            and getattr(trade, 'trade_type', 'PAPER') == 'REAL'
+                            and symbol in swing_symbols):
+                        continue
                     price_data = live_prices.get(symbol)
 
                     if not price_data:
@@ -284,6 +294,16 @@ class PositionManager:
                         
                         if hasattr(trade, 'exit_date'): trade.exit_date = datetime.utcnow()
                         if hasattr(trade, 'sell_time'): trade.sell_time = datetime.utcnow()
+
+                        # Close the REAL twin record too, so it can't trigger a second sell later
+                        if isinstance(trade, SwingTrade):
+                            for twin in open_paper:
+                                if (twin.symbol == symbol and twin.status == "OPEN"
+                                        and getattr(twin, 'trade_type', 'PAPER') == 'REAL'):
+                                    twin.status = "CLOSED"
+                                    twin.sell_price = current_price
+                                    twin.sell_time = datetime.utcnow()
+                                    twin.close_reason = "GUARDIAN_AUTO_SELL"
 
                         # If Paper Trade, update balance
                         if isinstance(trade, PaperTrade) and getattr(trade, 'trade_type', 'PAPER') == 'PAPER':
@@ -357,6 +377,23 @@ class PositionManager:
     # =========================================================================
     # CORE EVALUATION ENGINE
     # =========================================================================
+    @staticmethod
+    def _trading_days_held(trade) -> Optional[int]:
+        """Weekdays from the entry date to today (IST), counting the entry day as day 1.
+        Exchange holidays are not excluded, so on a holiday week this can run a day early."""
+        opened = getattr(trade, 'entry_date', None) or getattr(trade, 'buy_time', None)
+        if opened is None:
+            return None
+        if isinstance(opened, str):
+            try:
+                opened = datetime.fromisoformat(opened)
+            except ValueError:
+                return None
+        ist = timedelta(hours=5, minutes=30)
+        start = (opened + ist).date()          # stored as naive UTC
+        today = (datetime.utcnow() + ist).date()
+        return int(np.busday_count(start, today)) + 1
+
     def _evaluate_trade(
         self,
         trade, # Can be SwingTrade or PaperTrade
@@ -403,6 +440,24 @@ class PositionManager:
         scan_data["nifty_change"] = round(self._nifty_change_pct, 2)
         if hasattr(trade, 'scan_data'):
             trade.scan_data = scan_data
+
+        # ===== 0. [V6] Swing positions: the backtested exit, and nothing else =====
+        # Stop-loss, the 2R target, otherwise sell at the close of trading day
+        # SWING_MAX_HOLD_DAYS -- exactly the plan the checklist model was tested on.
+        # The 3% trailing / spike / panic rules below were never validated for swing.
+        if (getattr(trade, 'mode', None) or 'swing') == 'swing':
+            from app.services.swing_engine import SwingEngine
+            max_days = SwingEngine.SWING_MAX_HOLD_DAYS
+            if trade.stop_loss and current_price <= trade.stop_loss:
+                return "SELL", "Hard Stop Loss Hit", trade.stop_loss
+            if target and current_price >= target:
+                return "SELL", "Target Reached (2R)", trade.stop_loss
+            days_held = self._trading_days_held(trade)
+            now_ist = datetime.utcnow() + timedelta(hours=5, minutes=30)
+            near_close = (now_ist.hour, now_ist.minute) >= (15, 15)
+            if days_held is not None and (days_held > max_days or (days_held == max_days and near_close)):
+                return "SELL", f"Time Exit: day {days_held} of {max_days}", trade.stop_loss
+            return "HOLD", f"Swing hold: day {days_held or '?'} of {max_days}, stop {trade.stop_loss}", trade.stop_loss
 
         # ===== 1. Hard Stop Loss Hit =====
         if current_price <= trade.stop_loss:

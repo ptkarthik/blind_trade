@@ -65,6 +65,9 @@ async def startup_event():
     from app.models.job import Job
     from app.models.papertrade import PaperTrade, Account
     from app.models.swing_trade import SwingTrade
+    from app.models.forward_trade import ForwardTrade  # noqa: F401  (swing model forward test)
+    from app.models.intraday_forward_trade import IntradayForwardTrade  # noqa: F401  (intraday forward test)
+    from app.models.longterm_forward_trade import LongTermForwardTrade  # noqa: F401  (long-term forward test)
     from app.models.scan_snapshot import ScanSnapshot
     from app.models.trap_pattern import TrapPattern
     from app.models.trade_alert import TradeAlert
@@ -109,6 +112,32 @@ async def startup_event():
         scheduler.add_job(position_manager.run_hourly_deep_scan, 'cron', day_of_week='mon-fri', hour='9-15', minute='0')
         # Automated Kite Pre-Market Login (07:00 AM)
         scheduler.add_job(kite_data.initialize, 'cron', day_of_week='mon-fri', hour=7, minute=0)
+        # Forward test of the swing checklist model: entries at the open, exits on daily bars
+        from app.services.forward_test import forward_tester
+        scheduler.add_job(forward_tester.update_all, 'cron', day_of_week='mon-fri', hour='9-15', minute=20)
+        scheduler.add_job(forward_tester.update_all, 'cron', day_of_week='mon-fri', hour=15, minute=45)
+        # Intraday checklist: score opening-range events just after each 15-min bar closes
+        # (signal bars 9:45-13:30), then keep the forward test current until the close.
+        from app.services.intraday_checklist import intraday_checklist
+        scheduler.add_job(intraday_checklist.scan, 'cron', day_of_week='mon-fri', hour='10-13', minute='1,16,31,46',
+                          max_instances=1, coalesce=True)
+        scheduler.add_job(intraday_checklist.update, 'cron', day_of_week='mon-fri', hour='14-15', minute='5,35',
+                          max_instances=1, coalesce=True)
+        # Long-term checklist forward test: new monthly cohort + daily mark-to-market after the close
+        from app.services.longterm_checklist import longterm_checklist
+        scheduler.add_job(longterm_checklist.monthly_cycle, 'cron', day_of_week='mon-fri', hour=16, minute=0,
+                          max_instances=1, coalesce=True)
+        # Restore today's Kite session (and open the :5000 login callback) right away,
+        # in the background so a slow Zerodha check never delays API startup.
+        import asyncio as _asyncio
+        async def _kite_then_forward_test():
+            await kite_data.initialize()
+            try:
+                await forward_tester.update_all()  # catch up on anything missed while the app was off
+                await longterm_checklist.monthly_cycle()
+            except Exception as e:
+                print(f"Forward test catch-up failed: {e}")
+        _asyncio.create_task(_kite_then_forward_test())
         
         # ==========================================
         # 🤖 FULLY AUTOMATED TRADING SCANS (IST)

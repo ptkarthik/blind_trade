@@ -116,12 +116,32 @@ export function StockCardLongTerm({ signal, rank, onClick, onBuy }: StockCardLon
                 </div>
             </div>
 
+            {/* --- ANALYST CHECKLIST (backtested, price-based) --- */}
+            {signal.checklist && (
+                <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                    <div className="flex items-center justify-between">
+                        <span className="text-[10px] uppercase font-black tracking-wider text-slate-500">Analyst checklist · beat Nifty in 6 months</span>
+                        <span className={`text-xs font-black ${signal.checklist.band === signal.checklist.n_bands ? 'text-emerald-600' : 'text-slate-700'}`}>
+                            {(signal.checklist.probability * 100).toFixed(1)}% · band {signal.checklist.band}/{signal.checklist.n_bands}
+                        </span>
+                    </div>
+                    <ul className="mt-1.5 space-y-0.5">
+                        {(signal.checklist.reasons || []).slice(0, 3).map((r: any, i: number) => (
+                            <li key={i} className={`text-[11px] ${r.impact > 0 ? 'text-emerald-700' : 'text-rose-700'}`}>{r.impact > 0 ? '+' : '−'} {r.text}</li>
+                        ))}
+                    </ul>
+                    <p className="mt-1.5 text-[10px] text-slate-500">
+                        Tested 2023-26: the top band did not beat other stocks scored the same month. A screen, not a forecast.
+                    </p>
+                </div>
+            )}
+
             {/* --- MAIN METRICS GRID (Investment Grade) --- */}
             <div className="grid grid-cols-2 gap-4 py-4 border-t border-slate-100">
 
                 {/* 1. Quality & Value */}
                 <div className="space-y-1">
-                    <p className="text-[10px] uppercase font-bold text-slate-400">Fundamentals</p>
+                    <p className="text-[10px] uppercase font-bold text-slate-400">Fundamentals <span className="normal-case font-medium">(not backtested)</span></p>
                     <div className="flex flex-col gap-1">
                         <div className="flex justify-between text-xs">
                             <span className="text-slate-500">Quality</span>

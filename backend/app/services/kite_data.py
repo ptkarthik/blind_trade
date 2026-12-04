@@ -57,8 +57,42 @@ class KiteDataService:
             self._quote_semaphore = asyncio.Semaphore(1)  # Fully serialize
             self._quote_lock = asyncio.Lock()
 
+    def _adopt_session_file(self) -> None:
+        """
+        Pick up a session saved by ANOTHER process (e.g. the API server handled
+        the Zerodha login, and this is the worker). Without this, the worker
+        only checked once at startup and stayed on Yahoo all day.
+        A token that already failed here (TokenException) is not re-adopted.
+        """
+        if self._kite is None or not os.path.exists(self._session_file):
+            return
+        try:
+            with open(self._session_file, "r") as f:
+                session = json.load(f)
+            token = session.get("access_token")
+            login_time = datetime.fromisoformat(session["login_time"])
+            if not token or (datetime.now() - login_time).total_seconds() > 8 * 3600:
+                return
+            if token == self._access_token and self._is_ready:
+                return
+            if token == getattr(self, "_rejected_token", None):
+                return
+            self._access_token = token
+            self._kite.set_access_token(token)
+            if not self._instruments:
+                self._load_instruments_sync()
+            self._is_ready = True
+            logger.info(" [KITE] Adopted session saved by another process")
+        except Exception:
+            pass
+
+    def _mark_session_dead(self) -> None:
+        self._rejected_token = self._access_token
+        self._is_ready = False
+
     @property
     def is_ready(self) -> bool:
+        self._adopt_session_file()
         if not self._is_ready or not self._access_token:
             return False
             
@@ -100,6 +134,9 @@ class KiteDataService:
         except ImportError:
             print(" [KITE] kiteconnect package not installed. Run: pip install kiteconnect")
             return
+
+        # Always keep the :5000 redirect target alive (for tomorrow's re-login too)
+        self._start_callback_server()
 
         print("Testing _load_session")
         # Try loading existing session
@@ -251,63 +288,53 @@ class KiteDataService:
             driver.quit()
 
     def _start_callback_server(self):
-        """Starts a tiny HTTP server to catch the OAuth redirect callback."""
-        from http.server import HTTPServer, BaseHTTPRequestHandler
+        """
+        Keeps http://127.0.0.1:5000/callback listening for as long as the app runs,
+        so a Kite app whose Redirect URL is set to that address always works.
+        It forwards Zerodha's request_token to the API server's
+        /api/v1/market/kite/callback, which completes the login and saves the session
+        (the worker then picks it up from kite_session.json).
+        Whichever process (API or worker) binds port 5000 first owns it; both forward
+        to the same place, so it doesn't matter which.
+        Old behaviour served ONE request and closed after 5 minutes -> "refused to connect".
+        """
+        if getattr(KiteDataService, "_callback_thread_started", False):
+            return
+        KiteDataService._callback_thread_started = True
+
+        from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
         import urllib.parse
 
-        parent = self  # Capture reference for the handler
+        api_callback = "http://127.0.0.1:8012/api/v1/market/kite/callback"
 
         class CallbackHandler(BaseHTTPRequestHandler):
             def do_GET(self):
                 parsed = urllib.parse.urlparse(self.path)
-                params = urllib.parse.parse_qs(parsed.query)
-
-                if "request_token" in params:
-                    request_token = params["request_token"][0]
-                    self.send_response(200)
-                    self.send_header("Content-type", "text/html")
+                if parsed.path.rstrip("/") in ("", "/callback"):
+                    target = api_callback + ("?" + parsed.query if parsed.query else "")
+                    self.send_response(302)
+                    self.send_header("Location", target)
                     self.end_headers()
-
-                    # Process the token
-                    success = parent._process_login(request_token)
-
-                    if success:
-                        self.wfile.write(b"""
-                        <html><body style="font-family:Inter,sans-serif;text-align:center;padding:60px;background:#0a0a0a;color:#00ff88">
-                        <h1>&#10003; Kite Login Successful!</h1>
-                        <p>You can close this tab. The trading engine is now connected to Zerodha.</p>
-                        </body></html>
-                        """)
-                    else:
-                        self.wfile.write(b"""
-                        <html><body style="font-family:Inter,sans-serif;text-align:center;padding:60px;background:#0a0a0a;color:#ff4444">
-                        <h1>&#10007; Login Failed</h1>
-                        <p>Check the engine console for errors.</p>
-                        </body></html>
-                        """)
                 else:
-                    self.send_response(400)
+                    self.send_response(404)
                     self.end_headers()
-                    self.wfile.write(b"Missing request_token")
 
             def log_message(self, format, *args):
                 pass  # Suppress HTTP server logs
 
         def run_server():
             try:
-                server = HTTPServer(("127.0.0.1", 5000), CallbackHandler)
-                server.timeout = 300  # 5 min timeout for login
-                logger.info(" [KITE] Callback server listening on http://127.0.0.1:5000/callback")
-                server.handle_request()  # Handle single request then stop
-                server.server_close()
+                class _ExclusiveServer(ThreadingHTTPServer):
+                    allow_reuse_address = False  # Windows would otherwise let two processes share :5000
+                server = _ExclusiveServer(("127.0.0.1", 5000), CallbackHandler)
             except OSError as e:
-                if "address already in use" in str(e).lower() or "10048" in str(e):
-                    logger.warning("️ [KITE] Port 5000 busy — callback server skipped")
-                else:
-                    logger.error(f" [KITE] Callback server error: {e}")
+                # Another Blind Trade process already owns it - that's fine.
+                logger.info(f" [KITE] Port 5000 callback owned by another process ({e.__class__.__name__})")
+                return
+            logger.info(" [KITE] Callback listening on http://127.0.0.1:5000/callback")
+            server.serve_forever()
 
-        thread = Thread(target=run_server, daemon=True)
-        thread.start()
+        Thread(target=run_server, daemon=True, name="kite-callback-5000").start()
 
     def _process_login(self, request_token: str) -> bool:
         """Exchanges request_token for access_token and persists session."""
@@ -473,7 +500,7 @@ class KiteDataService:
                 # Token expired or rate limited
                 if "TokenException" in type(e).__name__ or "403" in str(e):
                     logger.warning(f" [KITE] Session expired during fetch — marking as not ready")
-                    self._is_ready = False
+                    self._mark_session_dead()
                 else:
                     logger.debug(f"[KITE] Historical fetch failed for {symbol}: {e}")
                 return pd.DataFrame()
@@ -559,7 +586,7 @@ class KiteDataService:
 
         except Exception as e:
             if "TokenException" in type(e).__name__:
-                self._is_ready = False
+                self._mark_session_dead()
                 logger.warning(" [KITE] Session expired during quote fetch")
             else:
                 logger.error(f" [KITE] Quote fetch failed: {e}")
@@ -709,7 +736,7 @@ class KiteDataService:
 
         except Exception as e:
             if "TokenException" in type(e).__name__:
-                self._is_ready = False
+                self._mark_session_dead()
             logger.debug(f"[KITE] Market depth fetch failed: {e}")
             return {}
 
@@ -733,7 +760,7 @@ class KiteDataService:
         if not token:
             return pd.DataFrame()
 
-        period_days = {"1d": 1, "2d": 2, "5d": 5, "7d": 7, "1mo": 30, "6mo": 180, "1y": 365, "2y": 730}
+        period_days = {"1d": 1, "2d": 2, "5d": 5, "7d": 7, "1mo": 30, "6mo": 180, "1y": 365, "2y": 730, "5y": 1825}
         days = period_days.get(period, 7)
         to_date = datetime.now()
         from_date = to_date - timedelta(days=days)
@@ -776,7 +803,9 @@ class KiteDataService:
             except:
                 pass
 
+        from app.core.config import settings
         return {
+            "configured": bool(settings.KITE_API_KEY and settings.KITE_API_SECRET),
             "is_ready": self.is_ready,
             "has_session": self._access_token is not None,
             "instruments_loaded": len(self._instruments),

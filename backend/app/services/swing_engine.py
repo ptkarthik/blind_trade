@@ -26,6 +26,26 @@ class SwingEngine:
     MIN_AVG_TURNOVER_CR = 3.0   # 20-day average traded value, in ₹ crore
     MIN_PRICE = 30.0            # avoid penny stocks / operator counters
 
+    # [V5] Rules backed by the walk-forward backtest of this engine (Dec 2026 audit):
+    #  - Pullback setups lost money under every exit tested -> disabled.
+    #  - New longs while Nifty is below its 200-DMA: 28% win rate, -0.34R/trade -> blocked
+    #    (the old -8 score penalty was nowhere near enough).
+    #  - Breakouts: the edge showed up over ~4 weeks, but the old exits (7-day time decay,
+    #    targets, trailing) cut it off -> exit = initial stop, else sell at the close of
+    #    trading day SWING_MAX_HOLD_DAYS. Enforced live by the Guardian (position_manager).
+    ENABLE_PULLBACK = False
+    BLOCK_BELOW_NIFTY_200DMA = True
+    SWING_MAX_HOLD_DAYS = 20
+
+    # [V6] Analyst-checklist model (research/swing_model_research.py). When the model file
+    # is present, breakouts are found and scored exactly as in the research backtest:
+    # 21 checklist questions -> learned weights -> probability the trade ends in profit.
+    USE_CHECKLIST_MODEL = True
+    FRESH_BREAKOUT_GAP = 10       # same "fresh breakout" rule as the research dataset
+    MAX_GAP_UP_PCT = 2.0          # tested plan skips the trade if it opens > 2% higher
+    _model = None
+    _model_loaded = False
+
     def __init__(self):
         self.job_states = {} # { job_id: {"progress": int, "total_steps": int, "results": list, "failed_symbols": list, "status_msg": str} }
         self.market_context = {"nifty_bullish": False, "nifty_sma50": 0, "nifty_price": 0}
@@ -74,7 +94,7 @@ class SwingEngine:
             df_nifty = None
             if kite_data.is_ready:
                 try:
-                    df_nifty = await kite_data.get_index_ohlc("NIFTY 50", period="1y", interval="1d")
+                    df_nifty = await kite_data.get_index_ohlc("NIFTY 50", period="2y", interval="1d")
                     if df_nifty is not None and not df_nifty.empty:
                         self.log(f" [KITE MARKET CONTEXT] Fetched NIFTY 50 index directly ({len(df_nifty)} candles)")
                 except Exception as e:
@@ -84,13 +104,22 @@ class SwingEngine:
             # Fallback: Yahoo NIFTYBEES
             if df_nifty is None or df_nifty.empty:
                 try:
-                    df_nifty, _ = await self._fetch_swing_ohlc_with_evasion("NIFTYBEES.NS", period="1y", interval="1d")
+                    df_nifty, _ = await self._fetch_swing_ohlc_with_evasion("NIFTYBEES.NS", period="2y", interval="1d")
                     if not df_nifty.empty:
                         self.log(f"[YAHOO FALLBACK] Fetched NIFTYBEES for market context ({len(df_nifty)} candles)")
                 except Exception:
                     pass
             
             if df_nifty is not None and not df_nifty.empty and len(df_nifty) > 50:
+                try:
+                    nc = df_nifty['close'].astype(float).copy()
+                    nc.index = pd.to_datetime(nc.index)
+                    if nc.index.tz is not None:
+                        nc.index = nc.index.tz_localize(None)
+                    nc.index = nc.index.normalize()
+                    self.nifty_close = nc[~nc.index.duplicated(keep='last')]
+                except Exception:
+                    self.nifty_close = None
                 from ta.trend import SMAIndicator
                 sma50_series = SMAIndicator(close=df_nifty['close'], window=50).sma_indicator()
                 nifty_price = safe_scalar(df_nifty['close'].iloc[-1])
@@ -260,6 +289,142 @@ class SwingEngine:
             print(msg, flush=True)
 
 
+    @classmethod
+    def load_model(cls):
+        """Load the learned checklist weights once (app/data/swing_model.json)."""
+        if not cls._model_loaded:
+            cls._model_loaded = True
+            try:
+                import json, os
+                path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "swing_model.json")
+                with open(path, encoding="utf-8") as fh:
+                    cls._model = json.load(fh)
+                logger.info(f"Swing checklist model loaded ({cls._model.get('version')}, AUC {cls._model.get('auc_validation')})")
+            except Exception as e:
+                logger.warning(f"Swing checklist model not available, using legacy scoring: {e}")
+                cls._model = None
+        return cls._model
+
+    def _score_checklist(self, df_1d: pd.DataFrame):
+        """
+        Run the analyst checklist on the latest bar. Returns None when today is not a
+        fresh breakout, else a dict with the probability, the plan and the reasons.
+        """
+        import numpy as np
+        from app.services.swing_features import build_features, checklist_reasons, TARGET_R
+        mdl = self.load_model()
+        nifty = getattr(self, "nifty_close", None)
+        if mdl is None or nifty is None or len(nifty) < 220:
+            return None
+        df = df_1d.copy()
+        df.index = pd.to_datetime(df.index)
+        if df.index.tz is not None:
+            df.index = df.index.tz_localize(None)
+        df.index = df.index.normalize()
+        df = df[~df.index.duplicated(keep='last')]
+        f = build_features(df, nifty)
+        last = f.iloc[-1]
+        if not bool(last["candidate"]):
+            return {"match": False, "reason": "No breakout above the 20-day pivot today"}
+        prior = f["candidate"].iloc[-1 - self.FRESH_BREAKOUT_GAP:-1]
+        if prior.any():
+            return {"match": False, "reason": f"Not a fresh breakout (another one in the last {self.FRESH_BREAKOUT_GAP} sessions)"}
+        feats = mdl["features"]
+        x = last[feats].astype(float)
+        if x.isna().any():
+            return {"match": False, "reason": "Not enough history for the checklist (needs ~1 year)"}
+        lo, hi = np.array(mdl["clip_lo"]), np.array(mdl["clip_hi"])
+        mu, sd = np.array(mdl["mean"]), np.array(mdl["std"])
+        coef = np.array(mdl["coef"])
+        z = (np.clip(x.values, lo, hi) - mu) / sd
+        contrib = coef * z
+        logit = float(contrib.sum() + mdl["intercept"])
+        prob = 1 / (1 + np.exp(-logit))
+        # Bands are fixed on validation; the track record shown is the latest unseen period
+        bands = mdl.get("buckets_validation", [])
+        record = mdl.get("buckets_test") or bands
+        band_idx = 0
+        for i, b in enumerate(bands):
+            if prob >= b["p_from"]:
+                band_idx = i
+        band = record[band_idx] if band_idx < len(record) else {}
+        # Checklist points: each item's push on the log-odds, x10 for readability
+        contributions = {f_: float(c) * 10 for f_, c in zip(feats, contrib)}
+        close = float(df["close"].iloc[-1])
+        stop = round(float(last["stop"]), 2)
+        risk = close - stop
+        return {
+            "match": True, "prob": float(prob), "band_index": band_idx, "n_bands": len(bands), "band": band,
+            "stop": stop, "target": round(close + TARGET_R * risk, 2), "pivot": round(float(last["pivot"]), 2),
+            "risk": risk, "values": x.to_dict(), "bar_date": df.index[-1].strftime("%Y-%m-%d"),
+            "reasons": checklist_reasons(x, contributions),
+        }
+
+    async def _analyze_with_checklist(self, sym, df_1d, real_price, avg_turnover_cr, is_provisional, job_id):
+        res = await asyncio.to_thread(self._score_checklist, df_1d)
+        if res is None:
+            return "LEGACY"
+        if not res.get("match"):
+            self.log(f"   {sym} | ₹{real_price} | {len(df_1d)}D | CHECKLIST: {res.get('reason')}")
+            return None
+        prob, band = res["prob"], res["band"]
+        top = res["band_index"] == res["n_bands"] - 1
+        signal = "BUY" if top else "HOLD"
+        sl, target = res["stop"], res["target"]
+        hist_r = band.get("avg_R")
+        hist_win = band.get("actual_win")
+        sector = market_service.get_sector_for_symbol(sym)
+        name = market_service.get_name_for_symbol(sym) or sym.replace('.NS', '').replace('.BO', '')
+        if job_id and self.job_states.get(job_id, {}).get("stop_requested"):
+            return None
+        port_result = portfolio_engine.calculate_position_size(real_price, sl)
+        gap_limit = round(real_price * (1 + self.MAX_GAP_UP_PCT / 100), 2)
+        reasons = res["reasons"]
+        reasons.insert(0, {"text": f"Checklist probability of a profitable trade: {prob*100:.1f}% "
+                                   f"(band {res['band_index']+1} of {res['n_bands']}; this band in 2023-26, unseen by the model: "
+                                   f"{(hist_win or 0)*100:.0f}% profitable, avg {hist_r:+.2f}R per trade)",
+                           "impact": 0, "label": "SUMMARY", "type": "info", "layer": 2})
+        if is_provisional:
+            reasons.append({"text": "Provisional: today's candle is still forming — confirm on the 3:30 PM close",
+                            "impact": 0, "layer": 3, "type": "caution"})
+        verdict = (f"SWING (BREAKOUT): fresh close above the 20-day high {res['pivot']}. "
+                   f"Checklist probability {prob*100:.1f}% (band {res['band_index']+1}/{res['n_bands']}). "
+                   f"Plan as tested: buy at tomorrow's open unless it opens above {gap_limit} or below the stop; "
+                   f"stop {sl}, target {target} (2R), otherwise sell at the close of trading day {self.SWING_MAX_HOLD_DAYS}. "
+                   + ("PROVISIONAL until today's close. " if is_provisional else "")
+                   + f"Ref Capital (1L) Allocation: {port_result['exposure_pct']}%.")
+        self.log(f"   BREAKOUT ━━ {sym} ━━ P(profit) {prob*100:.1f}% band {res['band_index']+1}/{res['n_bands']} [{signal}] "
+                 f"| Entry ~₹{real_price} SL ₹{sl} T ₹{target}")
+        score = round(prob * 100, 1)
+        return {
+            "symbol": sym, "name": name, "sector": sector, "price": round(real_price, 2),
+            "score": score, "probability": round(prob, 4),
+            "probability_band": res["band_index"] + 1, "probability_bands": res["n_bands"],
+            "band_history": {"avg_R": hist_r, "profitable_pct": round((hist_win or 0) * 100, 1),
+                             "trades": band.get("n"),
+                             "period": (self.load_model() or {}).get("tested_on") or (self.load_model() or {}).get("validated_on")},
+            "confidence": "TOP BAND" if top else "LOWER BAND",
+            "strategy": "BREAKOUT", "setup_type": "Checklist Breakout", "signal": signal,
+            "verdict": verdict,
+            "strategic_summary": "Ranked by a checklist model learned on 2014-2019 and checked on later years. "
+                                 "It ranks setups; it does not guarantee profit.",
+            "entry": round(real_price, 2), "stop_loss": sl, "target": target, "target_2": None,
+            "rr_ratio": 2.0, "resistance": None, "provisional": is_provisional,
+            "avg_turnover_cr": round(avg_turnover_cr, 2), "is_hybrid": False,
+            "max_hold_days": self.SWING_MAX_HOLD_DAYS,
+            "hold_duration": f"Up to {self.SWING_MAX_HOLD_DAYS} trading days (stop, 2R target, or day-{self.SWING_MAX_HOLD_DAYS} close)",
+            "priority": score, "delivery_pct": None, "reasons": reasons, "checklist": res["values"],
+            "signal_date": res["bar_date"], "model_version": (self.load_model() or {}).get("version"),
+            "amo_action": "✅ PLACE AMO LIMIT" if top else "⏸ WATCH ONLY",
+            "amo_reason": f"Skip if it opens above ₹{gap_limit} (>2% gap) or below the stop ₹{sl}.",
+            "premarket_checks": [f"Cancel if pre-market opens > ₹{gap_limit} (gap > 2%)",
+                                 f"Cancel if pre-market opens < ₹{sl} (below stop)"],
+            "risk_per_trade_pct": portfolio_engine.risk_per_trade_pct,
+            "position_size_type": "PORTFOLIO_CONSERVATIVE", "ref_capital": portfolio_engine.total_capital,
+            "risk_per_share": round(abs(real_price - sl), 2), "suggested_quantity": port_result["quantity"],
+            "capital_required": port_result["capital_required"], "portfolio_exposure": port_result["exposure_pct"],
+        }
+
     async def analyze_stock(self, sym: str, job_id: str = None):
         """
         Executes a Multi-Strategy Swing Scan (Pullback & Breakout).
@@ -267,9 +432,15 @@ class SwingEngine:
         try:
             if job_id and self.job_states.get(job_id, {}).get("stop_requested"): return None
 
+            # [V5] Regime gate: no new swing longs while Nifty is below its 200-DMA
+            if self.BLOCK_BELOW_NIFTY_200DMA and not self.market_context.get("nifty_above_200dma", True):
+                self.log(f"   {sym}: SKIP (Nifty below 200-DMA — new swing buys blocked)")
+                return None
+
             # 1. Fetch 1D Data - Swap to Anti-Ban Evasion
             # Minimum 60 candles (SMA 50 + buffer). SMA 200 is optional and handled gracefully.
-            df_1d, data_source = await self._fetch_swing_ohlc_with_evasion(sym, period="1y", interval="1d")
+            df_1d, data_source = await self._fetch_swing_ohlc_with_evasion(
+                sym, period="2y" if self.USE_CHECKLIST_MODEL else "1y", interval="1d")
             
             # --- Phase 4: Intraday Trap Protection (Live Data Injection) ---
             from app.services.kite_data import kite_data
@@ -356,6 +527,12 @@ class SwingEngine:
             except Exception:
                 is_provisional = False
 
+            # [V6] Analyst checklist model (falls back to the legacy scorer if unavailable)
+            if self.USE_CHECKLIST_MODEL:
+                out = await self._analyze_with_checklist(sym, df_1d, real_price, avg_turnover_cr, is_provisional, job_id)
+                if out != "LEGACY":
+                    return out
+
             # 2. Parallel Strategy Execution
             nifty_20d_ret = self.market_context.get("nifty_20d_return", 0)
             
@@ -366,6 +543,8 @@ class SwingEngine:
             
             pb_result = await asyncio.to_thread(ta_swing.analyze_pullback, df_1d, nifty_20d_ret, ctx, earnings_risk)
             bo_result = await asyncio.to_thread(ta_swing.analyze_breakout, df_1d, nifty_20d_ret, ctx, earnings_risk)
+            if not self.ENABLE_PULLBACK and pb_result.get("match"):
+                pb_result = {"match": False, "reason": "Pullbacks disabled (negative expectancy in backtest)"}
 
             # --- Diagnostic Log: Strategy Results ---
             pb_status = " MATCH" if pb_result.get("match") else f" {pb_result.get('reason', 'No Match')}"
@@ -1082,7 +1261,8 @@ class SwingEngine:
             verdict = f"SWING ({selected['strategy']}): {selected['setup_type']} detected. "
             rr_txt = f"{selected.get('rr_ratio', 0)}R"
             if selected.get("strategy") == "BREAKOUT":
-                verdict += f"Hybrid Exit: Partial at {target} ({rr_txt}), then trail via EMA 9. "
+                verdict += (f"Exit plan: sell if price hits the stop {sl}; otherwise hold and sell at the close of "
+                            f"trading day {self.SWING_MAX_HOLD_DAYS}. Target {target} ({rr_txt}) is for reference only. ")
             else:
                 verdict += f"Target at {target} ({rr_txt}). "
             if selected.get("resistance"):
@@ -1128,13 +1308,8 @@ class SwingEngine:
                 premarket_checks.append(f"Cancel AMO if pre-market opens < ₹{round(support_level, 2)} (Support Failure)")
 
             # --- DYNAMIC HOLD DURATION ---
-            dynamic_hold = "2 to 3 Weeks"
-            if selected.get("setup_type") == "MOMENTUM_IGNITER":
-                dynamic_hold = "1 to 3 Days"
-            elif selected.get("strategy") == "PULLBACK":
-                dynamic_hold = "5 to 10 Days"
-            elif selected.get("strategy") == "BREAKOUT" and locals().get("consol_days", 0) >= 10:
-                dynamic_hold = "3 to 6 Weeks"
+            # [V5] One tested exit rule for every swing trade: stop, else time exit
+            dynamic_hold = f"Up to {self.SWING_MAX_HOLD_DAYS} trading days (stop-loss or day-{self.SWING_MAX_HOLD_DAYS} close)"
 
             return {
                 "symbol": sym,
@@ -1156,7 +1331,8 @@ class SwingEngine:
                 "resistance": selected.get("resistance"),
                 "provisional": is_provisional,
                 "avg_turnover_cr": round(avg_turnover_cr, 2),
-                "is_hybrid": selected.get("is_hybrid_exit", False),
+                "is_hybrid": False,  # [V5] no partial/EMA-9 trail; stop + time exit only
+                "max_hold_days": self.SWING_MAX_HOLD_DAYS,
                 "hold_duration": dynamic_hold,
                 "priority": final_score,
                 "delivery_pct": selected.get("delivery_pct"),
@@ -1270,6 +1446,15 @@ class SwingEngine:
             
             # Sort by score descending (DO NOT cap at 50, so HOLD stocks aren't dropped)
             trade_plan = sorted(scan_results, key=lambda x: x.get("score", 0), reverse=True)
+
+            # [V6] Forward test: log confirmed (end-of-day) checklist breakouts, then advance
+            # any pending/open entries. Never blocks the scan if it fails.
+            try:
+                from app.services.forward_test import forward_tester
+                await forward_tester.record_from_scan(scan_results, log=self.log)
+                await forward_tester.update_all(log=self.log)
+            except Exception as e:
+                self.log(f" [FORWARD TEST] skipped: {e}")
 
             # --- AI BRAIN: FINAL GATEKEEPER ---
             from app.services.ai_brain import ai_brain

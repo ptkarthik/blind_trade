@@ -1,6 +1,6 @@
 fastapi
 uvicorn[standard]
-sqlalchemy
+sqlalchemy[asyncio]
 asyncpg
 aiosqlite
 pydantic
@@ -25,3 +25,11 @@ selenium
 webdriver-manager
 PyJWT
 passlib[bcrypt]
+
+yfinance
+kiteconnect
+apscheduler
+pytz
+aiohttp
+jugaad-data
+google-generativeai

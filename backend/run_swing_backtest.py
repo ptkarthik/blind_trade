@@ -70,9 +70,13 @@ def fetch_nifty_data(from_date, to_date):
     return pd.DataFrame()
 
 
+MAX_HOLD_DAYS = 20  # keep in sync with SwingEngine.SWING_MAX_HOLD_DAYS
+
+
 def simulate_trade(active_trade, latest_row, ctx, i):
-    """Simulate one day of trade management."""
-    high = safe_scalar(latest_row['high'])
+    """One day of trade management, using the live exit rule (V5):
+    sell at the stop (or the open, if it gaps below the stop); otherwise sell at the
+    close of trading day MAX_HOLD_DAYS. No target, partial exit or trailing stop."""
     low = safe_scalar(latest_row['low'])
     close = safe_scalar(latest_row['close'])
     open_p = safe_scalar(latest_row['open'])
@@ -87,47 +91,16 @@ def simulate_trade(active_trade, latest_row, ctx, i):
         active_trade['exit_price'] = active_trade['sl']
         active_trade['exit_reason'] = "STOP_LOSS"
         active_trade['status'] = "CLOSED"
-    elif high >= active_trade['target'] and active_trade['strategy'] == 'PULLBACK':
-        active_trade['exit_price'] = active_trade['target']
-        active_trade['exit_reason'] = "TARGET_HIT"
-        active_trade['status'] = "CLOSED"
-    elif high >= active_trade['target'] and active_trade['strategy'] == 'BREAKOUT' and not active_trade['partial_taken']:
-        active_trade['partial_taken'] = True
-        active_trade['partial_price'] = active_trade['target']
-        active_trade['sl'] = active_trade['entry']
-
-    if active_trade['status'] == "OPEN" and active_trade['days_held'] >= 7:
-        current_r = (close - active_trade['entry']) / max(active_trade['risk'], 0.01)
-        if current_r < 0.5:
-            active_trade['exit_price'] = close
-            active_trade['exit_reason'] = "TIME_DECAY_7D"
-            active_trade['status'] = "CLOSED"
-
-    if active_trade['status'] == "OPEN" and active_trade['days_held'] >= 21:
+    elif active_trade['days_held'] >= MAX_HOLD_DAYS:
         active_trade['exit_price'] = close
-        active_trade['exit_reason'] = "MAX_TIME_21D"
+        active_trade['exit_reason'] = f"TIME_EXIT_{MAX_HOLD_DAYS}D"
         active_trade['status'] = "CLOSED"
-
-    if active_trade['status'] == "OPEN" and active_trade['partial_taken']:
-        try:
-            ema9 = safe_scalar(ctx['ema_9'].iloc[i])
-            if close < ema9:
-                active_trade['exit_price'] = close
-                active_trade['exit_reason'] = "EMA9_TRAIL_HIT"
-                active_trade['status'] = "CLOSED"
-        except (IndexError, KeyError):
-            pass
 
     if active_trade['status'] == "CLOSED":
         risk = max(active_trade['risk'], 0.01)
-        if active_trade['partial_taken']:
-            r1 = (active_trade['partial_price'] - active_trade['entry']) / risk
-            r2 = (active_trade['exit_price'] - active_trade['entry']) / risk
-            active_trade['r_multiple'] = (r1 + r2) / 2
-        else:
-            active_trade['r_multiple'] = (active_trade['exit_price'] - active_trade['entry']) / risk
-        # [V4] Deduct realistic delivery round-trip costs (STT 0.1% x2, exchange, stamp,
-        # GST, DP charge + ~0.05% slippage) ≈ 0.30% of entry, expressed in R.
+        active_trade['r_multiple'] = (active_trade['exit_price'] - active_trade['entry']) / risk
+        # Realistic delivery round-trip costs (STT 0.1% x2, exchange, stamp, GST, DP
+        # charge + ~0.05% slippage) ~= 0.30% of entry, expressed in R.
         active_trade['r_multiple'] -= (active_trade['entry'] * ROUND_TRIP_COST_PCT) / risk
 
     return active_trade
@@ -150,7 +123,14 @@ def run_backtest(symbols, years=2):
         return
     print(f"  Nifty data: {len(nifty_df)} days OK")
 
-    # Pre-compute Nifty 20D returns
+    # Pre-compute Nifty 20D returns and the 200-DMA regime (V5: no new longs below it)
+    nifty_sma200 = nifty_df['close'].rolling(200).mean()
+    nifty_above_200 = {}
+    for idx_pos in range(len(nifty_df)):
+        dt = nifty_df.index[idx_pos]
+        key = dt.date() if hasattr(dt, 'date') else dt
+        sma = nifty_sma200.iloc[idx_pos]
+        nifty_above_200[key] = bool(pd.isna(sma) or nifty_df['close'].iloc[idx_pos] > sma)
     nifty_returns = {}
     for idx_pos in range(21, len(nifty_df)):
         dt = nifty_df.index[idx_pos]
@@ -193,6 +173,9 @@ def run_backtest(symbols, years=2):
                     active_trade = None
                 continue
 
+            if not nifty_above_200.get(date_key, True):
+                continue  # V5: new swing buys blocked while Nifty is below its 200-DMA
+
             df_slice = df.iloc[:i + 1]
             # [V4 FIX] Look-ahead bias: slicing a context computed on the FULL history leaked
             # future data — the 90-day volume POC and 60-day AVWAP are scalars/anchors taken
@@ -201,10 +184,7 @@ def run_backtest(symbols, years=2):
             ctx_slice = ta_swing.compute_context(df_slice)
             nifty_ret = nifty_returns.get(date_key, 0)
 
-            try:
-                pb = ta_swing.analyze_pullback(df_slice, nifty_ret, ctx_slice)
-            except Exception:
-                pb = {"match": False}
+            pb = {"match": False}  # V5: pullbacks disabled (negative expectancy)
             try:
                 bo = ta_swing.analyze_breakout(df_slice, nifty_ret, ctx_slice)
             except Exception:

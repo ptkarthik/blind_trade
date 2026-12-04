@@ -7,6 +7,10 @@ from typing import Optional
 
 router = APIRouter()
 
+# Routes Zerodha's browser redirect lands on. It carries no app login token,
+# so these must NOT sit behind the auth lock (see api.py).
+public_router = APIRouter()
+
 @router.get("/status")
 async def get_market_status(job_type: Optional[str] = None):
     """
@@ -78,32 +82,39 @@ async def trigger_kite_login():
     await kite_data.initialize()
     return kite_data.get_status()
 
-@router.get("/kite/callback")
-async def kite_callback(request_token: str):
+@public_router.get("/kite/callback")
+async def kite_callback(request_token: str = "", status: str = ""):
     """
-    OAuth Callback for Kite Connect in Production.
-    The user's Kite Dashboard must have the Redirect URL set to this endpoint.
+    OAuth callback for Kite Connect. Set the Redirect URL of your app on
+    https://developers.kite.trade to:  http://127.0.0.1:8012/api/v1/market/kite/callback
     """
+    import asyncio as _asyncio
     from app.services.kite_data import kite_data
     from fastapi.responses import HTMLResponse
-    
-    success = kite_data._process_login(request_token)
-    
-    if success:
-        return HTMLResponse(content="""
-        <html><body style="font-family:Inter,sans-serif;text-align:center;padding:60px;background:#0a0a0a;color:#00ff88">
+
+    dashboard = "http://localhost:5173/"
+    ok = False
+    if request_token and kite_data._kite is not None:
+        ok = await _asyncio.to_thread(kite_data._process_login, request_token)
+
+    if ok:
+        return HTMLResponse(content=f"""
+        <html><head><meta http-equiv="refresh" content="2;url={dashboard}"></head>
+        <body style="font-family:Inter,sans-serif;text-align:center;padding:60px;background:#0a0a0a;color:#00ff88">
         <h1>&#10003; Kite Login Successful!</h1>
-        <p>You can close this tab and return to the dashboard. The trading engine is now connected to Zerodha.</p>
-        <script>setTimeout(()=>window.close(), 3000);</script>
-        </body></html>
-        """)
-    else:
-        return HTMLResponse(content="""
+        <p>Taking you back to the dashboard...</p>
+        <p><a style="color:#8ab4ff" href="{dashboard}">Go now</a></p>
+        </body></html>""")
+
+    reason = ("Kite API key/secret are not set in the backend .env file" if kite_data._kite is None
+              else "Zerodha did not return a valid login token (login cancelled or expired). Try again.")
+    return HTMLResponse(status_code=400, content=f"""
         <html><body style="font-family:Inter,sans-serif;text-align:center;padding:60px;background:#0a0a0a;color:#ff4444">
-        <h1>&#10007; Login Failed</h1>
-        <p>Check the backend logs for errors.</p>
-        </body></html>
-        """)
+        <h1>&#10007; Kite Login Failed</h1>
+        <p>{reason}</p>
+        <p>Details are in the "Blind Trade Backend API" window.</p>
+        <p><a style="color:#8ab4ff" href="{dashboard}">Back to dashboard</a></p>
+        </body></html>""")
 
 import asyncio
 @router.post("/macro-sync")

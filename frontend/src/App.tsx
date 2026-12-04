@@ -7,7 +7,8 @@ import { PerformanceAuditView } from './components/PerformanceAuditView';
 import { ActivePositionsView } from './components/ActivePositionsView';
 import { PaperOrderModal } from './components/PaperOrderModal';
 import { AdminView } from './components/AdminView';
-import { List, Activity, AlertTriangle, ShieldCheck, Search, X, Loader2, Sparkles, BarChart3, Shield } from 'lucide-react';
+import { ForwardTestView } from './components/ForwardTestView';
+import { List, Activity, AlertTriangle, ShieldCheck, Search, X, Loader2, Sparkles, BarChart3, Shield, FlaskConical } from 'lucide-react';
 import { SearchBox } from './components/SearchBox';
 import { StockCardLongTerm } from './components/StockCardLongTerm';
 import { StockCardIntraday } from './components/StockCardIntraday';
@@ -74,7 +75,7 @@ function App() {
       return cached ? JSON.parse(cached) : null;
     } catch { return null; }
   });
-  const [activeTab, setActiveTab] = useState<'deals' | 'portfolio' | 'papertrade' | 'audit' | 'positions' | 'admin'>('deals');
+  const [activeTab, setActiveTab] = useState<'deals' | 'portfolio' | 'papertrade' | 'audit' | 'positions' | 'forward' | 'admin'>('deals');
   const lastCompletedJobId = useRef<string | null>(null);
   const currentSignalJobId = useRef<string | null>(null);
 
@@ -517,6 +518,8 @@ function App() {
                        setKiteStatus(res.data);
                        if (res.data.is_ready) {
                            console.log("Kite Connected Successfully!");
+                       } else if (res.data.configured === false) {
+                           alert("Kite is not set up yet.\n\nOpen blind_trade\\backend\\.env, fill in KITE_API_KEY and KITE_API_SECRET from https://developers.kite.trade, then run start_app.bat again.");
                        } else if (res.data.login_url) {
                            // [V45 FIX] Redirect to Zerodha login page automatically
                            window.location.href = res.data.login_url;
@@ -833,6 +836,13 @@ function App() {
               >
                 <BarChart3 className="h-3 w-3" /> HISTORY
               </button>
+              <button
+                onClick={() => setActiveTab('forward')}
+                className={`px-6 py-2 rounded-lg text-xs font-black tracking-widest uppercase flex items-center gap-2 transition-all ${activeTab === 'forward' ? 'bg-card shadow-sm text-primary border border-primary/20' : 'text-muted-foreground hover:text-foreground'}`}
+                title="Paper tracking of the swing checklist model"
+              >
+                <FlaskConical className="h-3 w-3" /> FORWARD TEST
+              </button>
               {isAdmin && (
                 <button
                   onClick={() => setActiveTab('admin')}
@@ -868,6 +878,7 @@ function App() {
             {activeTab === 'portfolio' && <PortfolioOptimizer />}
             {activeTab === 'audit' && <PerformanceAuditView />}
             {activeTab === 'positions' && <ActivePositionsView mode={mode} />}
+            {activeTab === 'forward' && <ErrorBoundary><ForwardTestView /></ErrorBoundary>}
           </>
         )}
       </main >

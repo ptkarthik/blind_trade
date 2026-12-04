@@ -8,13 +8,22 @@ interface LoginViewProps {
 
 export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
     const [isRegistering, setIsRegistering] = useState(false);
-    const [username, setUsername] = useState('');
-    const [password, setPassword] = useState('');
+    const [username_, setUsername] = useState('');
+    const [password_, setPassword] = useState('');
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        // Read straight from the form: browser/password-manager autofill
+        // doesn't always fire onChange, so React state can be empty.
+        const form = new FormData(e.currentTarget as HTMLFormElement);
+        const username = String(form.get('username') ?? username_).trim();
+        const password = String(form.get('password') ?? password_);
+        if (!username || !password) {
+            setError('Please enter a username and password');
+            return;
+        }
         setError('');
         setLoading(true);
 
@@ -66,7 +75,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
                             </div>
                             <input
                                 type="text"
-                                value={username}
+                                name="username"
+                                autoComplete="username"
+                                value={username_}
                                 onChange={(e) => setUsername(e.target.value)}
                                 placeholder="Username"
                                 className="w-full pl-11 pr-4 py-3 bg-zinc-900 border border-zinc-800 rounded-xl text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500 transition-all font-mono"
@@ -79,7 +90,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
                             </div>
                             <input
                                 type="password"
-                                value={password}
+                                name="password"
+                                autoComplete={isRegistering ? 'new-password' : 'current-password'}
+                                value={password_}
                                 onChange={(e) => setPassword(e.target.value)}
                                 placeholder="Password"
                                 className="w-full pl-11 pr-4 py-3 bg-zinc-900 border border-zinc-800 rounded-xl text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500 transition-all font-mono"
@@ -95,7 +108,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
 
                         <button
                             type="submit"
-                            disabled={loading || !password || !username}
+                            disabled={loading}
                             className="w-full flex items-center justify-center gap-2 py-3 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl font-bold transition-all shadow-lg shadow-indigo-900/20"
                         >
                             {loading ? (

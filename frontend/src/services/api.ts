@@ -31,7 +31,11 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
     (response) => response,
     (error) => {
-        if (error.response && error.response.status === 401) {
+        // A failed login/register is also a 401: let the login form show the
+        // error instead of reloading the page (which looked like "nothing happened").
+        const url: string = error.config?.url || '';
+        const isAuthCall = url.includes('/auth/login') || url.includes('/auth/register');
+        if (error.response && error.response.status === 401 && !isAuthCall) {
             localStorage.removeItem('blind_trade_token');
             window.location.reload();
         }
@@ -126,3 +130,19 @@ export const brokerApi = {
 };
 
 export default api;
+
+export const forwardTestApi = {
+    getScorecard: () => api.get('/forward-test/'),
+    update: () => api.post('/forward-test/update'),
+};
+
+export const intradayChecklistApi = {
+    getScorecard: () => api.get('/intraday-checklist/'),
+    scan: () => api.post('/intraday-checklist/scan'),
+    update: () => api.post('/intraday-checklist/update'),
+};
+
+export const longtermChecklistApi = {
+    getScorecard: () => api.get('/longterm-checklist/'),
+    run: () => api.post('/longterm-checklist/run'),
+};
